@@ -28,9 +28,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -83,6 +84,84 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+class BuildError(RuntimeError):
+    """可预期的构建错误，包含失败阶段和可操作的信息。"""
+
+
+def error_text(exc: BaseException) -> str:
+    # CalledProcessError 的 str() 包含完整命令行，可能暴露签名密码或 Secret。
+    if isinstance(exc, subprocess.CalledProcessError):
+        cmd = exc.cmd
+        tool = Path(str(cmd[0] if isinstance(cmd, (list, tuple)) else cmd)).name
+        return f"{tool} 执行失败 (exit={exc.returncode})"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"外部命令执行超时 ({exc.timeout}s)"
+    if isinstance(exc, requests.RequestException):
+        response = exc.response
+        return f"HTTP {response.status_code}" if response is not None else type(exc).__name__
+    message = str(exc)
+    for secret in sorted({
+        KS_PASS, KEY_PASS, SO_TOKEN, os.environ.get("GH_PAT", ""),
+        os.environ.get("KEYSTORE_B64", ""),
+    } - {""}, key=len, reverse=True):
+        message = message.replace(secret, "***")
+    return message or type(exc).__name__
+
+
+def report_error(stage: str, exc: BaseException) -> None:
+    message = f"{stage}: {error_text(exc)}"
+    log(f"[x] {message}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # GitHub Actions workflow command escaping.
+        safe = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        log(f"::error::{safe}")
+
+
+def run_checked(args, *, stage: str, **kwargs):
+    try:
+        return subprocess.run(args, check=True, **kwargs)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise BuildError(f"{stage}: {error_text(exc)}") from None
+
+
+def retry_network(operation, label: str, attempts: int = 3):
+    """Retry only transient, read-only network operations (including streams)."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except requests.RequestException as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            transient = status in {408, 429, 500, 502, 503, 504} or isinstance(
+                exc, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)
+            )
+            if not transient or attempt == attempts:
+                raise BuildError(f"{label} 失败: {error_text(exc)}") from None
+            delay = 2 ** (attempt - 1)
+            log(f"[!] {label}: {error_text(exc)}；{delay}s 后重试 ({attempt}/{attempts})")
+            time.sleep(delay)
+
+
+def request_json(method: str, url: str, label: str, **kwargs):
+    def request():
+        with requests.request(method, url, **kwargs) as response:
+            response.raise_for_status()
+            try:
+                return response.json()
+            except ValueError:
+                raise BuildError(f"{label} 未返回有效 JSON") from None
+    return retry_network(request, label)
+
+
+def is_http_url(value) -> bool:
+    if not isinstance(value, str) or not value.strip() or any(c.isspace() for c in value):
+        return False
+    try:
+        url = urlsplit(value)
+        return url.scheme in {"http", "https"} and bool(url.hostname)
+    except ValueError:
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # 签名证书
 # --------------------------------------------------------------------------- #
@@ -91,7 +170,7 @@ def _generate_keystore() -> None:
     KEYSTORE.parent.mkdir(parents=True, exist_ok=True)
     # keytool 的 PKCS12 不支持独立私钥密码；JKS 支持两种密码不同。
     store_type = "PKCS12" if KS_PASS == KEY_PASS else "JKS"
-    subprocess.run(
+    run_checked(
         [
             "keytool", "-genkeypair", "-v",
             "-keystore", str(KEYSTORE),
@@ -104,7 +183,7 @@ def _generate_keystore() -> None:
             "-keypass", KEY_PASS,
             "-dname", "CN=mc-build, OU=dev, O=dev, L=City, ST=State, C=CN",
         ],
-        check=True,
+        stage="生成签名证书",
     )
     log(f"[√] 已生成 {KEYSTORE} (alias={KEY_ALIAS})")
 
@@ -123,18 +202,21 @@ def _upload_secret_gh(name: str, value: str) -> bool:
 
     try:
         subprocess.run(
-            ["gh", "secret", "set", name, "-R", repo, "-b", value],
+            ["gh", "secret", "set", name, "-R", repo],
+            input=value, text=True,
             env={**os.environ, "GH_TOKEN": pat},
             check=True,
         )
         return True
-    except subprocess.CalledProcessError as e:
-        log(f"[!] 上传 Secret 失败: {e}")
+    except (subprocess.SubprocessError, OSError) as e:
+        log(f"[!] 上传 Secret 失败: {error_text(e)}")
         return False
 
 
 def ensure_keystore() -> None:
     if KEYSTORE.exists():
+        if not KEYSTORE.is_file() or KEYSTORE.stat().st_size == 0:
+            raise BuildError(f"签名证书无效: {KEYSTORE}")
         log(f"[*] 使用已有 keystore: {KEYSTORE}")
         return
 
@@ -154,7 +236,7 @@ def ensure_keystore() -> None:
                 tmp.unlink(missing_ok=True)
             except Exception:
                 pass
-            raise RuntimeError(f"KEYSTORE_B64 解码失败: {e}") from e
+            raise BuildError("KEYSTORE_B64 解码失败，请检查 Secret 格式") from None
         log(f"[√] keystore 已恢复: {KEYSTORE}")
         return
 
@@ -175,16 +257,33 @@ def load_state() -> dict:
     if not STATE_FILE.exists():
         return {}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise BuildError(f"状态文件无法读取或损坏: {STATE_FILE}；请检查备份或使用 force_rebuild") from None
+    if not isinstance(state, dict) or not isinstance(state.get("so_tag", ""), str):
+        raise BuildError(f"状态文件结构无效: {STATE_FILE}")
+    versions = state.get("apk_versions", {})
+    if not isinstance(versions, dict) or any(not isinstance(v, str) for v in versions.values()):
+        raise BuildError(f"状态文件 apk_versions 无效: {STATE_FILE}")
+    return state
 
 
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    # 同目录写入，再原子替换，避免中断时留下半个 JSON。
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=STATE_FILE.parent, delete=False
+        ) as f:
+            tmp = Path(f.name)
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        tmp.replace(STATE_FILE)
+    except OSError as exc:
+        raise BuildError(f"保存状态失败: {error_text(exc)}") from None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -192,16 +291,12 @@ def save_state(state: dict) -> None:
 # --------------------------------------------------------------------------- #
 def fetch_version_info(b_value: str) -> dict:
     log(f"[*] 请求 APK 版本接口 (b={b_value}): {VERSION_API}")
-    r = requests.post(
-        VERSION_API,
+    return request_json(
+        "POST", VERSION_API, f"APK 版本接口 (b={b_value})",
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         data={"b": b_value},
         timeout=60,
     )
-    r.raise_for_status()
-    data = r.json()
-    log(f"[*] 接口返回: {json.dumps(data, ensure_ascii=False)[:400]}")
-    return data
 
 
 def parse_version_info(data) -> dict:
@@ -215,28 +310,38 @@ def parse_version_info(data) -> dict:
     elif isinstance(data, dict):
         item = data
     else:
-        raise ValueError(f"无法解析版本信息: {data!r}")
+        raise BuildError("无法解析版本信息：返回结构无效")
 
+    if not isinstance(item, dict):
+        raise BuildError("版本信息不是对象")
     version = item.get("version") or item.get("version_all") or item.get("ver")
+    version_all = item.get("version_all") or version
+    if isinstance(version_all, bool) or not isinstance(version_all, (str, int)) or not re.fullmatch(
+        r"[0-9A-Za-z][0-9A-Za-z._+-]*", str(version_all)
+    ) or ".." in str(version_all):
+        raise BuildError("版本信息缺少有效版本号")
     link_obj = item.get("link") or item.get("links") or {}
+    if not isinstance(link_obj, dict):
+        raise BuildError("版本信息的 link 字段无效")
     onedrive = None
     for k, v in link_obj.items():
         if k.lower().replace(" ", "") == "onedrive" and isinstance(v, dict):
             onedrive = v
             break
     if onedrive is None:
-        raise ValueError(f"未找到 OneDrive 链接: {link_obj!r}")
+        raise BuildError("未找到 OneDrive 链接")
 
     links = {
         "ARMv7": onedrive.get("ARMv7") or onedrive.get("armv7"),
         "ARMv8": onedrive.get("ARMv8") or onedrive.get("armv8") or onedrive.get("ARM64"),
     }
-    if not links["ARMv7"] and not links["ARMv8"]:
-        raise ValueError(f"OneDrive 里没有 ARMv7/ARMv8 链接: {onedrive!r}")
+    links = {abi: url if is_http_url(url) else None for abi, url in links.items()}
+    if not any(links.values()):
+        raise BuildError("OneDrive 里没有有效 ARMv7/ARMv8 链接")
 
     return {
         "version": version,
-        "version_all": item.get("version_all"),
+        "version_all": str(version_all),
         "update_time": item.get("update_time"),
         "file_size": item.get("file_size"),
         "links": links,
@@ -261,27 +366,42 @@ def fetch_so_release_info() -> dict:
         headers["Authorization"] = f"Bearer {SO_TOKEN}"
 
     log(f"[*] 请求 so release: {api}")
-    r = requests.get(api, headers=headers, timeout=30)
-    r.raise_for_status()
-    rel = r.json()
-
-    tag = rel.get("tag_name", "")
-    assets = [
-        {"name": a["name"], "url": a["browser_download_url"], "size": a["size"]}
-        for a in rel.get("assets", [])
-    ]
+    rel = request_json("GET", api, "SO Release 接口", headers=headers, timeout=30)
+    if not isinstance(rel, dict) or not isinstance(rel.get("tag_name"), str) or not rel["tag_name"]:
+        raise BuildError("SO Release 缺少有效 tag_name")
+    tag = rel["tag_name"]
+    raw_assets = rel.get("assets")
+    if not isinstance(raw_assets, list):
+        raise BuildError("SO Release assets 字段无效")
+    assets = []
+    for asset in raw_assets:
+        if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
+            raise BuildError("SO Release asset 结构无效")
+        name = asset["name"]
+        if not name.lower().endswith(".so"):
+            continue
+        url, size = asset.get("browser_download_url"), asset.get("size")
+        if not is_http_url(url) or isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise BuildError(f"SO asset 元数据无效: {name}")
+        assets.append({"name": name, "url": url, "size": size})
     log(f"[*] so release tag: {tag}，共 {len(assets)} 个 asset")
     return {"tag": tag, "assets": assets, "matched": True}
 
 
 def _load_so_map() -> dict:
     p = Path("so_map.json")
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise BuildError(f"SO 映射文件无法读取或损坏: {p}") from None
+    if not isinstance(data, dict) or any(
+        not isinstance(m, dict) or any(not isinstance(v, str) or not v for v in m.values())
+        for m in data.values()
+    ):
+        raise BuildError(f"SO 映射文件结构无效: {p}")
+    return data
 
 
 def download_so_assets(assets: list, dest_root: Path) -> int:
@@ -305,18 +425,40 @@ def download_so_assets(assets: list, dest_root: Path) -> int:
         )
         mapped = so_map.get(abi, {}).get(name)
         rel = mapped if mapped else name
-        dest = dest_root / abi / rel
+        dest = dest_root / abi / _safe_relative_path(rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
         log(f"[so] 下载 {name} ({a['size']/1024/1024:.2f} MB) -> {dest.relative_to(dest_root)}")
-        with requests.get(a["url"], headers=headers, stream=True, timeout=600) as r:
-            r.raise_for_status()
-            with open(dest, "wb") as f:
-                for buf in r.iter_content(chunk_size=1 << 20):
-                    if buf:
-                        f.write(buf)
+        download_file(a["url"], dest, headers=headers, expected_size=a["size"])
         count += 1
     log(f"[so] 共下载 {count} 个 .so 文件")
     return count
+
+
+def refresh_so_cache(assets: list, dest: Path) -> int:
+    """只有完整下载成功才替换原缓存，失败时保留上一次可用文件。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}-", dir=dest.parent))
+    new_dir, backup = staging / "new", staging / "old"
+    new_dir.mkdir()
+    try:
+        count = download_so_assets(assets, new_dir)
+        if count <= 0:
+            raise BuildError("release 没有下载到任何 .so")
+        if dest.exists():
+            dest.replace(backup)
+        try:
+            new_dir.replace(dest)
+        except OSError:
+            if backup.exists():
+                backup.replace(dest)
+            raise
+        return count
+    finally:
+        # 若回滚也失败，保留旧目录，避免丢失唯一一份缓存。
+        if backup.exists() and not dest.exists():
+            log(f"[!] 旧 SO 缓存保留在: {backup}")
+        else:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -327,9 +469,9 @@ def resolve_share_code(share_url: str) -> str:
 
 
 def get_openlist_url(share_code: str) -> str:
-    log(f"[*] 解析分享码: {share_code}")
-    r = requests.post(
-        GET_LINK_API,
+    log("[*] 解析 APK 分享链接")
+    data = request_json(
+        "POST", GET_LINK_API, "分享链接接口",
         json={"s_link": share_code},
         headers={
             **HTTP_HEADERS,
@@ -338,15 +480,14 @@ def get_openlist_url(share_code: str) -> str:
         },
         timeout=30,
     )
-    r.raise_for_status()
-    data = r.json()
-    if data.get("status") != 200:
-        raise RuntimeError(f"get_link 失败: {data}")
-    msg = data.get("message") or []
-    if not msg:
-        raise RuntimeError(f"无效链接: {data}")
-    o_link = msg[0]["o_link"]
-    log(f"[*] openlist url: {o_link}")
+    if not isinstance(data, dict) or data.get("status") != 200:
+        raise BuildError("get_link 未返回成功状态")
+    msg = data.get("message")
+    if not isinstance(msg, list) or not msg or not isinstance(msg[0], dict):
+        raise BuildError("get_link 缺少下载链接")
+    o_link = msg[0].get("o_link")
+    if not is_http_url(o_link):
+        raise BuildError("get_link 返回的下载链接无效")
     return o_link
 
 
@@ -372,13 +513,29 @@ def download_file(
     dest: Path,
     chunk: int = 1 << 20,
     validate_zip: bool = False,
+    *,
+    headers: dict | None = None,
+    expected_size: int | None = None,
 ) -> str:
-    log(f"[*] 下载: {url[:120]}...")
+    if not is_http_url(url):
+        raise BuildError("下载链接无效")
+    # 重试包围整个流，而非仅 HTTP 请求头；每一次失败都清理 .part。
+    return retry_network(
+        lambda: _download_once(url, dest, chunk, validate_zip, headers, expected_size),
+        f"下载 {dest.name}",
+    )
+
+
+def _download_once(url, dest, chunk, validate_zip, headers, expected_size) -> str:
+    log(f"[*] 下载 {dest.name}")
     part = dest.with_name(dest.name + ".part")
     orig_name = dest.name
 
     try:
-        with requests.get(url, headers=HTTP_HEADERS, stream=True, timeout=600) as r:
+        with requests.get(
+            url, headers={**(headers or HTTP_HEADERS), "Accept-Encoding": "identity"},
+            stream=True, timeout=600,
+        ) as r:
             r.raise_for_status()
 
             cd = r.headers.get("content-disposition", "")
@@ -396,7 +553,12 @@ def download_file(
             if orig_name != dest.name:
                 log(f"[*] 服务端文件名: {orig_name}")
 
-            total = int(r.headers.get("content-length", 0) or 0)
+            try:
+                total = int(r.headers.get("content-length", 0) or 0)
+            except (TypeError, ValueError):
+                raise BuildError("下载响应 Content-Length 无效") from None
+            if total < 0:
+                raise BuildError("下载响应 Content-Length 无效")
             log(f"[*] 文件大小: {total/1024/1024:.2f} MB" if total else "[*] 文件大小未知")
 
             done = 0
@@ -411,8 +573,12 @@ def download_file(
                         pct = done * 100 // total
                         log(f"    进度: {pct}% ({done/1024/1024:.1f}/{total/1024/1024:.1f} MB)")
 
+            if done == 0:
+                raise BuildError("下载内容为空")
             if total and done != total:
-                raise RuntimeError(f"下载大小不一致: HTTP={total} 实际={done}")
+                raise BuildError(f"下载大小不一致: HTTP={total} 实际={done}")
+            if expected_size is not None and done != expected_size:
+                raise BuildError(f"下载大小不一致: Release={expected_size} 实际={done}")
 
         if validate_zip and not zipfile.is_zipfile(part):
             raise RuntimeError(f"下载文件不是有效 ZIP/APK: {part}")
@@ -420,12 +586,11 @@ def download_file(
         part.replace(dest)
         log(f"[*] 下载完成，共 {dest.stat().st_size/1024/1024:.2f} MB")
         return orig_name
-    except Exception:
+    finally:
         try:
             part.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
+        except OSError as exc:
+            log(f"[!] 无法清理临时下载 {part.name}: {error_text(exc)}")
 
 
 # --------------------------------------------------------------------------- #
@@ -434,11 +599,11 @@ def download_file(
 def _check_apktool() -> None:
     if not shutil.which("apktool"):
         raise RuntimeError("找不到 apktool")
-    try:
-        out = subprocess.check_output(["apktool", "--version"], text=True).strip()
-        log(f"[*] apktool 版本: {out}")
-    except Exception:
-        pass
+    result = run_checked(
+        ["apktool", "--version"], stage="检查 apktool", capture_output=True,
+        text=True, timeout=15,
+    )
+    log(f"[*] apktool 版本: {result.stdout.strip()}")
 
 
 def _prepare_aapt2() -> str:
@@ -536,9 +701,7 @@ def _prepare_aapt2() -> str:
             check=True,
         )
     except Exception as e:
-        raise RuntimeError(
-            f"aapt2 无法正常执行: {local_aapt2}: {e}"
-        ) from e
+        raise BuildError(f"aapt2 无法正常执行: {local_aapt2}: {error_text(e)}") from None
 
     version = next(
         (line.strip() for line in result.stdout.splitlines() if line.strip()),
@@ -554,9 +717,9 @@ def extract_with_apktool(apk: Path, out_dir: Path) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    run_checked(
         ["apktool", "d", "-f", "-o", str(out_dir), str(apk)],
-        check=True,
+        stage="apktool 解包",
     )
 
 
@@ -578,7 +741,7 @@ def repack_with_apktool(src_dir: Path, out_apk: Path) -> None:
         "-o", str(out_apk),
     ]
     log(f"[*] 执行: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True)
+    run_checked(cmd, stage="apktool 打包")
 
     if not out_apk.is_file() or out_apk.stat().st_size == 0:
         raise RuntimeError(f"apktool 未生成有效 APK: {out_apk}")
@@ -749,7 +912,7 @@ def _default_so_name(name: str) -> str:
 
 def _safe_relative_path(path_text: str) -> Path:
     rel = Path(path_text)
-    if rel.is_absolute() or ".." in rel.parts:
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts or "\\" in path_text:
         raise RuntimeError(f"非法相对路径: {path_text}")
     return rel
 
@@ -840,7 +1003,7 @@ def zipalign_apk(src: Path, dst: Path) -> None:
     if dst.exists():
         dst.unlink()
     log(f"[*] zipalign: {tool}")
-    subprocess.run([tool, "-f", "-p", "4", str(src), str(dst)], check=True)
+    run_checked([tool, "-f", "-p", "4", str(src), str(dst)], stage="zipalign")
     if not dst.is_file():
         raise RuntimeError(f"zipalign 没有生成文件: {dst}")
 
@@ -932,7 +1095,7 @@ def sign_apk(src: Path, dst: Path) -> None:
 
     try:
         log("[*] 执行 apksigner sign：V1/V2/V3=true，V4=false")
-        subprocess.run(cmd, check=True)
+        run_checked(cmd, stage="apksigner 签名")
         if not tmp_dst.is_file() or tmp_dst.stat().st_size == 0:
             raise RuntimeError(f"apksigner 未生成有效签名 APK: {tmp_dst}")
 
@@ -1032,18 +1195,29 @@ def build_one(
 # main
 # --------------------------------------------------------------------------- #
 def main() -> int:
+    try:
+        return _main()
+    except KeyboardInterrupt:
+        log("[x] 构建已取消")
+        return 130
+    except Exception as exc:
+        report_error("构建流程异常", exc)
+        return 1
+
+
+def _main() -> int:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
 
     try:
         ensure_keystore()
-    except (FileNotFoundError, RuntimeError) as e:
-        log(f"[x] {e}")
+    except (OSError, RuntimeError) as e:
+        report_error("签名证书初始化", e)
         return 1
 
     try:
         _check_apktool()
     except RuntimeError as e:
-        log(f"[x] {e}")
+        report_error("apktool 检查", e)
         return 1
 
     state = load_state()
@@ -1058,7 +1232,7 @@ def main() -> int:
         if SO_REPO and (not so_info.get("matched") or not so_info.get("assets")):
             raise RuntimeError("SO_REPO 已配置，但最新 release 没有可用 .so asset")
     except Exception as e:
-        log(f"[!] 获取 so release 失败: {e}")
+        report_error("获取 SO Release", e)
         if SO_REPO:
             return 1
         so_info = {"tag": "", "assets": [], "matched": False}
@@ -1077,7 +1251,7 @@ def main() -> int:
             info = fetch_version_info(ch["b"])
             parsed = parse_version_info(info)
         except Exception as e:
-            log(f"[!] {ch['label']} 获取版本失败: {e}")
+            report_error(f"{ch['label']} 获取版本", e)
             had_version_error = True
             continue
 
@@ -1113,19 +1287,15 @@ def main() -> int:
         return 0
 
     # 处理 so_patch（共用）
-    if so_info["assets"] and (so_changed or not SO_PATCH_DIR.exists()):
-        if SO_PATCH_DIR.exists():
-            shutil.rmtree(SO_PATCH_DIR)
-        SO_PATCH_DIR.mkdir(parents=True, exist_ok=True)
-        count = download_so_assets(so_info["assets"], SO_PATCH_DIR)
-        if count <= 0:
-            log("[x] release 没有下载到任何 .so")
-            return 1
-    elif SO_PATCH_DIR.exists():
+    has_cache = SO_PATCH_DIR.is_dir() and any(
+        p.is_file() and p.stat().st_size > 0 for p in SO_PATCH_DIR.rglob("*.so")
+    )
+    if so_info["assets"] and (so_changed or not has_cache):
+        refresh_so_cache(so_info["assets"], SO_PATCH_DIR)
+    elif has_cache:
         log(f"[*] 复用现有 so_patch（tag={remote_so or local_so or '(local)'}）")
     else:
-        log("[x] 没有可用 so_patch")
-        return 1
+        raise BuildError("没有可用 so_patch")
 
     # 工作目录：保留 workflow 预置的 build_work/_tools/aapt2，避免清理后
     # AAPT2_PATH 变成悬空路径。其余旧构建内容全部清理。
@@ -1150,7 +1320,7 @@ def main() -> int:
             ("ARMv8", job["links"].get("ARMv8")),
         ):
             if not url:
-                log(f"[!] 跳过 {ch['name']}/{abi}: 无下载链接")
+                report_error(f"{ch['name']}/{abi}", BuildError("无有效下载链接"))
                 all_ok = False
                 continue
             try:
@@ -1161,26 +1331,16 @@ def main() -> int:
                     channel=ch["name"],
                     out_dir=DIST_DIR / ch["name"],
                 )
+                if out in results[ch["name"]]:
+                    raise BuildError(f"输出文件名与另一个架构冲突: {out.name}")
                 results[ch["name"]].append(out)
             except Exception as e:
-                log(f"[x] {ch['name']}/{abi} 构建失败: {e}")
-                import traceback
-                traceback.print_exc()
+                report_error(f"{ch['name']}/{abi} 构建失败", e)
                 all_ok = False
 
     if not any(results.values()):
         log("[x] 没有任何产物生成")
         return 1
-
-    # 只有全部 requested jobs 成功才更新 state，避免跳过失败重试。
-    if all_ok:
-        new_apks = dict(local_apks)
-        for job in jobs:
-            new_apks[job["channel"]["name"]] = job["remote_apk"]
-        save_state({"so_tag": remote_so, "apk_versions": new_apks})
-        log(f"[*] 已记录状态: so={remote_so} apk={new_apks}")
-    else:
-        log("[!] 存在失败项，不记录状态，下次将重试")
 
     log("=" * 60)
     total = 0
@@ -1191,8 +1351,13 @@ def main() -> int:
         for p in outs:
             log(f"    - {p}  ({p.stat().st_size/1024/1024:.2f} MB)")
             total += 1
-    log(f"[√] 全部完成，共 {total} 个产物")
+    log(f"{'[√] 全部完成' if all_ok else '[x] 部分构建失败'}，共 {total} 个产物")
     log("=" * 60)
+
+    # 失败产物保留作诊断，但不会生成发布输出或推进版本状态。
+    if not all_ok:
+        log("[!] 存在失败项，不记录状态、不发布，下次将重试")
+        return 1
 
     # Outputs for GitHub Actions
     gho = os.environ.get("GITHUB_OUTPUT")
@@ -1210,7 +1375,12 @@ def main() -> int:
                     f.write(f"{p}\n")
                 f.write("EOF\n")
 
-    return 0 if all_ok else 1
+    new_apks = dict(local_apks)
+    for job in jobs:
+        new_apks[job["channel"]["name"]] = job["remote_apk"]
+    save_state({"so_tag": remote_so, "apk_versions": new_apks})
+    log(f"[*] 已记录状态: so={remote_so} apk={new_apks}")
+    return 0
 
 
 if __name__ == "__main__":
